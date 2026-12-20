@@ -149,6 +149,74 @@ class TestRegistry(unittest.TestCase):
             registry._calculate_dependency_flag(method_two)
             self.assertTrue("Circular Dependency Error" in str(context.exception))
 
+    def test_multiple_dependencies_all_execute_first(self):
+        # A method depending on ONE | TWO must wait for *both*, not either.
+        # THREE is registered before TWO so it is visited before TWO in each pass.
+        FLAGS = Flags("ONE", "TWO", "THREE")
+        registry = FlagRegistry()
+
+        @registry.register(flag=FLAGS.ONE, key="one")
+        def method_one(data):
+            return 1
+
+        @registry.register(
+            flag=FLAGS.THREE, depends_on=FLAGS.ONE | FLAGS.TWO, key="three"
+        )
+        def method_three(data):
+            return data["one"] + data["two"]
+
+        @registry.register(flag=FLAGS.TWO, key="two")
+        def method_two(data):
+            return 2
+
+        result = registry.build_out(FLAGS.THREE, pass_datastructure=True)
+        self.assertEqual(result, dict(one=1, two=2, three=3))
+
+    def test_diamond_dependency_is_not_circular(self):
+        # THREE -> ONE and THREE -> TWO -> ONE.  ONE is reached twice, but there is no cycle.
+        FLAGS = Flags("ONE", "TWO", "THREE")
+        registry = FlagRegistry()
+
+        @registry.register(flag=FLAGS.ONE, key="one")
+        def method_one(data):
+            return 1
+
+        @registry.register(flag=FLAGS.TWO, depends_on=FLAGS.ONE, key="two")
+        def method_two(data):
+            return data["one"] + 1
+
+        @registry.register(
+            flag=FLAGS.THREE, depends_on=FLAGS.ONE | FLAGS.TWO, key="three"
+        )
+        def method_three(data):
+            return data["one"] + data["two"]
+
+        self.assertEqual(
+            registry._calculate_dependency_flag(method_three), FLAGS.ONE | FLAGS.TWO
+        )
+        result = registry.build_out(FLAGS.THREE, pass_datastructure=True)
+        self.assertEqual(result, dict(one=1, two=2, three=3))
+
+    def test_longer_cycle_still_detected(self):
+        FLAGS = Flags("ONE", "TWO", "THREE")
+        registry = FlagRegistry()
+
+        @registry.register(flag=FLAGS.ONE, depends_on=FLAGS.THREE, key="one")
+        def method_one(data):
+            pass
+
+        @registry.register(flag=FLAGS.TWO, depends_on=FLAGS.ONE, key="two")
+        def method_two(data):
+            pass
+
+        @registry.register(flag=FLAGS.THREE, depends_on=FLAGS.TWO, key="three")
+        def method_three(data):
+            pass
+
+        with self.assertRaises(Exception) as context:
+            registry.build_out(FLAGS.ONE)
+        self.assertIn("Circular Dependency Error", str(context.exception))
+
     def test_do_method_pass_requires_another_pass(self):
         FLAGS = Flags("ONE", "TWO")
         registry = FlagRegistry()
