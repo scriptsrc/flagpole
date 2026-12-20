@@ -36,6 +36,7 @@ import contextlib
 import functools
 import graphlib
 import inspect
+import queue
 from collections.abc import Mapping
 
 __all__ = ["Builder", "DependencyError", "ERRORS_KEY", "Field", "Selection"]
@@ -352,8 +353,11 @@ class Builder:
 
         def results():
             runs = (job.run(item) for item in items)
-            for run in _stream(runs, executor, window):
-                yield run.item, run.result()
+            # Close the inner stream explicitly (rather than relying on garbage
+            # collection) so leaving early cancels queued work right away.
+            with contextlib.closing(_stream(runs, executor, window)) as stream:
+                for run in stream:
+                    yield run.item, run.result()
 
         return results()
 
@@ -381,8 +385,9 @@ class Builder:
         _check_positive("limit", limit)
         job = self._job(only, inputs, on_error, sync=False)
         runs = [job.run(item) for item in _check_items(items)]
-        async for _ in _astream(_aiter(runs), limit, window=None):
-            pass
+        async with contextlib.aclosing(_astream(iter(runs), limit, None)) as stream:
+            async for _ in stream:
+                pass
         return [run.result() for run in runs]
 
     def aiter_build(
@@ -400,6 +405,10 @@ class Builder:
         in-flight fields immediately; otherwise that happens when the event
         loop finalizes the generator.
 
+        Async sources are read in the background while fields run, so a slow
+        source doesn't hold back results that are already done, and a source
+        may wait on a field's side effects before yielding its next item.
+
         :param limit: Maximum number of fields running at once (see :meth:`abuild`).
         :param window: Maximum number of items in progress at once (see
             :meth:`iter_build`).
@@ -407,20 +416,30 @@ class Builder:
         _check_positive("limit", limit)
         _check_positive("window", window)
         job = self._job(only, inputs, on_error, sync=False)
-        if not hasattr(items, "__aiter__"):
+        if hasattr(items, "__aiter__"):
+            items = aiter(items)
+        else:
             items = _check_items(items)
 
         async def results():
-            async def runs():
-                if hasattr(items, "__aiter__"):
+            if hasattr(items, "__anext__"):
+
+                async def runs():
                     async for item in items:
                         yield job.run(item)
-                else:
-                    for item in items:
-                        yield job.run(item)
 
-            async for run in _astream(runs(), limit, window):
-                yield run.item, run.result()
+                source = runs()
+            else:
+                source = (job.run(item) for item in items)
+            try:
+                async with contextlib.aclosing(
+                    _astream(source, limit, window)
+                ) as stream:
+                    async for run in stream:
+                        yield run.item, run.result()
+            finally:
+                if hasattr(source, "aclose"):
+                    await source.aclose()
 
         return results()
 
@@ -441,11 +460,17 @@ class Builder:
 
 
 def _check_items(items):
+    """Return an iterator over ``items`` without pulling anything from it."""
     if isinstance(items, Mapping):
         raise TypeError(
             "items must be an iterable of mappings; to build a single item use build()"
         )
-    return items
+    try:
+        return iter(items)
+    except TypeError:
+        raise TypeError(
+            "items must be an iterable of mappings, got %s" % type(items).__name__
+        ) from None
 
 
 def _check_positive(name, value):
@@ -457,11 +482,6 @@ def _check_positive(name, value):
         raise ValueError(
             "%s must be a positive integer or None, got %r" % (name, value)
         )
-
-
-async def _aiter(iterable):
-    for value in iterable:
-        yield value
 
 
 class _Job:
@@ -615,6 +635,20 @@ class _InlineExecutor:
         return future
 
 
+# Both drivers below follow the same shape.  Each loop iteration:
+#
+#   1. admits at most one new run from the source (if the window has room),
+#   2. collects every completed future/task without blocking (blocking only
+#      when there is nothing else to do),
+#   3. calls ready() on "dirty" runs (new, or with a newly finished field)
+#      and schedules their work,
+#   4. yields any of those runs that are now complete.
+#
+# Completions arrive through done-callbacks, so a loop iteration costs time
+# proportional to what changed, not to the number of runs or futures in
+# flight, and no completed result can be passed over.
+
+
 def _stream(runs, executor, window):
     """
     Execute runs on ``executor``, yielding each run as it completes.
@@ -623,65 +657,74 @@ def _stream(runs, executor, window):
     (``None``: unlimited) are in progress at once.  Closing the generator
     early cancels queued work.
     """
-    active = []
-    pending = {}
+    live = {}  # in-progress runs (an insertion-ordered set)
+    dirty = {}  # runs to re-examine
+    inflight = {}  # future -> (run, field)
+    completions = queue.SimpleQueue()  # fed by future callbacks (any thread)
     exhausted = False
     try:
         while True:
-            while not exhausted and (window is None or len(active) < window):
+            if not exhausted and (window is None or len(live) < window):
                 run = next(runs, None)
                 if run is None:
                     exhausted = True
                 else:
-                    active.append(run)
-            if not active:
+                    live[run] = dirty[run] = None
+            if not live and exhausted:
                 return
 
-            submitted = finished = False
-            for run in active:
+            done = []
+            room = not exhausted and (window is None or len(live) < window)
+            if not dirty and not room:
+                # Nothing to examine and nothing to admit: wait for a result.
+                if not inflight:  # pragma: no cover - defensive
+                    raise RuntimeError(
+                        "flagpole: no progress possible; please report this"
+                    )
+                done.append(completions.get())
+            while True:
+                try:
+                    done.append(completions.get_nowait())
+                except queue.Empty:
+                    break
+            for future in done:
+                run, field = inflight.pop(future)
+                run.finish(field, future)
+                dirty[run] = None
+
+            examine, dirty = list(dirty), {}
+            for run in examine:
                 for field, kwargs in run.ready():
                     future = executor.submit(field, **kwargs)
-                    submitted = True
                     if future.done():
                         # Inline (or very fast) results: record immediately so a
                         # failure in "raise" mode stops before more work starts.
                         run.finish(field, future)
-                        finished = True
+                        dirty[run] = None
                     else:
-                        pending[future] = (run, field)
-
-            completed = [run for run in active if not run.active]
-            if completed:
-                active = [run for run in active if run.active]
-                for run in completed:
+                        inflight[future] = (run, field)
+                        future.add_done_callback(completions.put)
+            for run in examine:
+                if run in live and not run.active:
+                    del live[run]
                     yield run
-                continue
-            if finished:
-                # Those results may have released more fields.  Submit them
-                # before blocking, or they would sit idle behind unrelated
-                # pending work (and deadlock if that work waits on them).
-                continue
-            if pending:
-                done, _ = concurrent.futures.wait(
-                    pending, return_when=concurrent.futures.FIRST_COMPLETED
-                )
-                for future in done:
-                    run, field = pending.pop(future)
-                    run.finish(field, future)
-            elif not submitted:  # pragma: no cover - defensive
-                # ready() drains everything it can, so an active run with nothing
-                # submitted and nothing pending would loop forever.
-                raise RuntimeError("flagpole: no progress possible; please report this")
     finally:
-        for future in pending:
+        for future in inflight:
             future.cancel()
-        concurrent.futures.wait(pending)
+        concurrent.futures.wait(inflight)
+
+
+_SOURCE_DONE = object()
 
 
 async def _astream(runs, limit, window):
     """
-    Async version of :func:`_stream`.  ``runs`` is an async iterator; ``limit``
-    caps how many fields run at once.
+    Async version of :func:`_stream`.  ``limit`` caps how many fields run at
+    once.
+
+    ``runs`` may be a regular iterator (pulled directly) or an async iterator,
+    which is read by a background task so that fields keep running, and
+    results keep flowing, while the source is slow.
     """
     if limit is None:
         semaphore = contextlib.nullcontext()
@@ -694,37 +737,79 @@ async def _astream(runs, limit, window):
                 return await field.fn(**kwargs)
             return await asyncio.to_thread(field.fn, **kwargs)
 
-    active = []
-    pending = {}
+    async def pull():
+        try:
+            return await anext(runs)
+        except StopAsyncIteration:
+            return _SOURCE_DONE
+
+    is_async_source = hasattr(runs, "__anext__")
+    live = {}
+    dirty = {}
+    inflight = {}  # task -> (run, field)
+    completions = []
+    wake = asyncio.Event()
+
+    def notify(task):
+        completions.append(task)
+        wake.set()
+
+    feeder = None  # task reading the next run from an async source
     exhausted = False
     try:
         while True:
-            while not exhausted and (window is None or len(active) < window):
-                try:
-                    active.append(await anext(runs))
-                except StopAsyncIteration:
-                    exhausted = True
-            if not active:
+            if not exhausted and (window is None or len(live) < window):
+                if not is_async_source:
+                    run = next(runs, None)
+                    if run is None:
+                        exhausted = True
+                    else:
+                        live[run] = dirty[run] = None
+                elif feeder is None:
+                    feeder = asyncio.ensure_future(pull())
+                    feeder.add_done_callback(notify)
+            if not live and exhausted:
                 return
 
-            for run in active:
-                for field, kwargs in run.ready():
-                    pending[asyncio.ensure_future(call(field, kwargs))] = (run, field)
-
-            completed = [run for run in active if not run.active]
-            if completed:
-                active = [run for run in active if run.active]
-                for run in completed:
-                    yield run
-                continue
-            if not pending:  # pragma: no cover - defensive
-                raise RuntimeError("flagpole: no progress possible; please report this")
-            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            room = not exhausted and (window is None or len(live) < window)
+            if not dirty and not completions and not (room and not is_async_source):
+                # Nothing to examine or admit right now: wait for a field to
+                # finish or the source to produce.
+                if not inflight and feeder is None:  # pragma: no cover - defensive
+                    raise RuntimeError(
+                        "flagpole: no progress possible; please report this"
+                    )
+                await wake.wait()
+            wake.clear()
+            done, completions[:] = list(completions), []
             for task in done:
-                run, field = pending.pop(task)
-                run.finish(field, task)
+                if task is feeder:
+                    feeder = None
+                    run = task.result()  # re-raises errors creating the run
+                    if run is _SOURCE_DONE:
+                        exhausted = True
+                    else:
+                        live[run] = dirty[run] = None
+                else:
+                    run, field = inflight.pop(task)
+                    run.finish(field, task)
+                    dirty[run] = None
+
+            examine, dirty = list(dirty), {}
+            for run in examine:
+                for field, kwargs in run.ready():
+                    task = asyncio.ensure_future(call(field, kwargs))
+                    inflight[task] = (run, field)
+                    task.add_done_callback(notify)
+            for run in examine:
+                if run in live and not run.active:
+                    del live[run]
+                    yield run
     finally:
-        for task in pending:
+        tasks = list(inflight)
+        if feeder is not None:
+            tasks.append(feeder)
+        for task in tasks:
             task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)

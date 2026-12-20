@@ -1,6 +1,7 @@
 """iter_build and aiter_build."""
 
 import asyncio
+import concurrent.futures
 import contextlib
 import itertools
 import threading
@@ -71,7 +72,7 @@ def test_items_are_consumed_lazily(doubler):
     )
     assert pulled == []  # nothing happens until iteration starts
     next(results)
-    assert len(pulled) == 2
+    assert 1 <= len(pulled) <= 2  # never more than `window` ahead
     assert len(list(results)) == 99
     assert len(pulled) == 100
 
@@ -213,7 +214,105 @@ def test_empty_items_and_unbounded_window(doubler):
     assert len(list(doubler.iter_build([{"n": i} for i in range(5)], window=None))) == 5
 
 
+class SlowFirstExecutor:
+    """Item n == 0 runs on a thread pool; every other item completes inside submit()."""
+
+    def __init__(self, pool):
+        self.pool = pool
+
+    def submit(self, fn, /, **kwargs):
+        if kwargs["n"] == 0:
+            return self.pool.submit(fn, **kwargs)
+        future = concurrent.futures.Future()
+        future.set_result(fn(**kwargs))
+        return future
+
+
+def test_completed_pending_work_is_not_starved_by_instant_results():
+    # Every item after the first completes instantly, forever.  The first
+    # item's result must still be collected once its future finishes.
+    b = Builder()
+
+    @b.field
+    def work(n):
+        time.sleep(0.02 if n == 0 else 0.001)
+        return n
+
+    deadline = time.monotonic() + 3
+    seen_first = False
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        results = b.iter_build(
+            ({"n": n} for n in itertools.count()),
+            executor=SlowFirstExecutor(pool),
+            window=2,
+        )
+        with contextlib.closing(results):
+            for item, _ in results:
+                if item["n"] == 0:
+                    seen_first = True
+                    break
+                if time.monotonic() > deadline:
+                    break
+    assert seen_first
+
+
+def test_non_iterable_items_rejected_at_call_time(doubler):
+    with pytest.raises(TypeError, match="items must be an iterable of mappings"):
+        doubler.iter_build(123)
+    with pytest.raises(TypeError, match="items must be an iterable of mappings"):
+        doubler.aiter_build(123)
+    with pytest.raises(TypeError, match="items must be an iterable of mappings"):
+        doubler.build_many(123)
+
+
 # --- aiter_build ------------------------------------------------------------------
+
+
+def test_aiter_build_schedules_items_while_waiting_for_input():
+    # The source yields one item, then waits for that item's field to run
+    # before yielding the next.  Filling the window before scheduling would
+    # deadlock.
+    b = Builder()
+
+    async def main():
+        ran = asyncio.Event()
+
+        @b.field
+        async def work(n):
+            ran.set()
+            return n
+
+        async def source():
+            yield {"n": 0}
+            await ran.wait()
+            yield {"n": 1}
+
+        return await asyncio.wait_for(collect(b.aiter_build(source(), window=10)), 2)
+
+    assert sorted(item["n"] for item, _ in asyncio.run(main())) == [0, 1]
+
+
+def test_aiter_build_delivers_results_while_input_is_slow():
+    b = Builder()
+
+    @b.field
+    async def work(n):
+        return n
+
+    async def source():
+        yield {"n": 0}
+        await asyncio.sleep(0.5)  # a slow next page
+        yield {"n": 1}
+
+    async def main():
+        start = time.monotonic()
+        async with contextlib.aclosing(b.aiter_build(source(), window=10)) as results:
+            async for item, _ in results:
+                return item["n"], time.monotonic() - start
+
+    first, elapsed = asyncio.run(main())
+    assert first == 0
+    assert elapsed < 0.3  # not held back until the slow page arrives
 
 
 async def collect(agen):
@@ -247,7 +346,7 @@ def test_aiter_build_with_async_iterable():
         return first, pulled_after_first, rest
 
     first, pulled_after_first, rest = asyncio.run(main())
-    assert pulled_after_first == 5
+    assert 1 <= pulled_after_first <= 5  # never more than `window` ahead
     assert len(rest) == 49
     assert sorted([first] + rest, key=lambda p: p[0]["n"])[3][1] == {"doubled": 6}
 
@@ -293,9 +392,11 @@ def test_aiter_build_aclosing_cancels_in_flight():
             async for _, result in results:
                 assert result == {"work": 0.0}
                 break
+        # Checked inside the event loop: cleanup must be finished when the
+        # aclosing block exits, not deferred to asyncio.run()'s shutdown.
+        return list(cancelled)
 
-    asyncio.run(main())
-    assert cancelled == [10, 10]
+    assert asyncio.run(main()) == [10, 10]
 
 
 def test_aiter_build_validation_and_errors():
