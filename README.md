@@ -3,15 +3,11 @@ Flag arg parser to build out a dictionary with optional keys.
 
 [![Version](http://img.shields.io/pypi/v/flagpole.svg?style=flat)](https://pypi.python.org/pypi/flagpole/)
 
-[![Build Status](https://travis-ci.org/scriptsrc/flagpole.svg?branch=master)](https://travis-ci.org/scriptsrc/flagpole)
+[![Build Status](https://github.com/scriptsrc/flagpole/actions/workflows/pythonpackage.yml/badge.svg)](https://github.com/scriptsrc/flagpole/actions/workflows/pythonpackage.yml)
 
 [![Coverage Status](https://coveralls.io/repos/github/scriptsrc/flagpole/badge.svg?branch=master&1)](https://coveralls.io/github/scriptsrc/flagpole?branch=master)
 
-[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/python/black)
-
-[![Total alerts](https://img.shields.io/lgtm/alerts/g/scriptsrc/flagpole.svg?logo=lgtm&logoWidth=18)](https://lgtm.com/projects/g/scriptsrc/flagpole/alerts/)
-
-[![Language grade: Python](https://img.shields.io/lgtm/grade/python/g/scriptsrc/flagpole.svg?logo=lgtm&logoWidth=18)](https://lgtm.com/projects/g/scriptsrc/flagpole/context:python)
+[![Code style: black](https://img.shields.io/badge/code%20style-black-000000.svg)](https://github.com/psf/black)
 
 # Install:
 
@@ -123,8 +119,7 @@ And then you can call `registry.build_out()` like so:
 ```python
 def get_elbv2(alb_arn, flags=FLAGS.ALL, **conn):
     alb = dict(Arn=alb_arn)
-    registry.build_out(flags, start_with=alb, pass_datastructure=True, **conn)
-    return result
+    return registry.build_out(flags, start_with=alb, pass_datastructure=True, **conn)
 ```
 
 Note: You can build any arbitrary combination of flags such as: `flags=FLAGS.RULES | FLAGS.LISTENERS`

@@ -115,10 +115,10 @@ class FlagRegistry:
         :param calculated: set of methods this function has been called with.  Used to detect dependency cycles.
         :return dependencies: binary flag (int) created by binary-ORing each dependency in the chain.
         """
-        if not calculated:
-            calculated = set([method])
-        else:
-            calculated.add(method)
+        # `calculated` holds only the methods on the current path from the starting
+        # method.  Each branch gets its own copy so that a method reachable through
+        # two different branches (a diamond) is not mistaken for a cycle.
+        calculated = set(calculated or ()) | {method}
 
         method_flag, dependencies = self._get_method_flag(method)
         methods = self._find_methods_matching_flag(dependencies)
@@ -194,7 +194,7 @@ class FlagRegistry:
 
         # Check if all method dependencies have been executed.
         # If a method still has unexecuted dependencies, add the method to the queue.
-        if method_dependencies and not (method_dependencies & executed_flag):
+        if (method_dependencies & executed_flag) != method_dependencies:
             return False
 
         # At least one of the return values is required. Call the method.
@@ -304,9 +304,9 @@ class Flags(object):
         self.flags = OrderedDict()
         self._idx = 0
         for flag in flags:
-            self.flags[flag] = 2 ** self._idx
+            self.flags[flag] = 2**self._idx
             self._idx += 1
-        self.flags["ALL"] = 2 ** self._idx - 1
+        self.flags["ALL"] = 2**self._idx - 1
         self.flags["None"] = 0
         self.flags["NONE"] = 0
 
