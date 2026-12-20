@@ -114,6 +114,12 @@ class Field:
     def __call__(self, *args, **kwargs):
         return self.fn(*args, **kwargs)
 
+    def __reduce__(self):
+        # Pickle by reference (module + qualified name), like a function.  The
+        # decorated name in the module refers to this Field, not the original
+        # function, so this is what lets process-based executors run fields.
+        return self.__qualname__
+
     def __or__(self, other):
         return Selection([self]) | other
 
@@ -486,7 +492,7 @@ def _drive(runs, executor):
             submitted = False
             for run in runs:
                 for field, kwargs in run.ready():
-                    future = executor.submit(field.fn, **kwargs)
+                    future = executor.submit(field, **kwargs)
                     submitted = True
                     if future.done():
                         # Inline (or very fast) results: record immediately so a

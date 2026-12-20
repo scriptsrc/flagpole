@@ -1,7 +1,7 @@
 """
 flagpole
 =====
-Flagpole is a Flag arg parser to build out a dictionary with optional keys.
+Build a dictionary out of optional, dependency-aware fields.
 :copyright: (c) 2017 by Netflix, see AUTHORS for more
 :license: Apache, see LICENSE for more details.
 """
@@ -27,7 +27,7 @@ setup(
     author="Patrick Kelley",
     author_email="patrickbarrettkelley@gmail.com",
     url="https://github.com/scriptsrc/flagpole",
-    description="Flagpole is a Flag arg parser to build out a dictionary with optional keys.",
+    description="Build a dictionary out of optional, dependency-aware fields.",
     long_description=long_description,
     long_description_content_type="text/markdown",
     license="Apache-2.0",

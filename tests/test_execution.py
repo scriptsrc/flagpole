@@ -254,6 +254,26 @@ def test_executor_raise_mode_cancels_queued_work():
     assert len(started) < 20
 
 
+def test_fields_pickle_by_reference():
+    import pickle
+
+    from tests.process_fields import doubled
+
+    assert pickle.loads(pickle.dumps(doubled)) is doubled
+
+
+def test_process_pool_executor():
+    import os
+    from concurrent.futures import ProcessPoolExecutor
+
+    from tests.process_fields import builder
+
+    with ProcessPoolExecutor(max_workers=2) as pool:
+        results = builder.build_many([{"n": 1}, {"n": 2}], executor=pool)
+    assert [r["doubled"][1] for r in results] == [2, 4]
+    assert all(r["pid"] != os.getpid() for r in results)
+
+
 def test_sync_build_rejects_async_fields():
     b = Builder()
 
@@ -341,6 +361,22 @@ def test_abuild_error_modes(flaky):
     assert set(result[ERRORS_KEY]) == {"tags", "tag_summary", "raw", "derived"}
     with pytest.raises(Boom):
         asyncio.run(flaky.abuild(inputs=INPUTS))
+
+
+def test_abuild_record_ends_on_skipped_dependents():
+    b = Builder()
+
+    @b.field
+    async def first():
+        raise Boom()
+
+    @b.field(needs=[first])
+    async def second(first):
+        pass
+
+    result = asyncio.run(b.abuild(on_error="record"))
+    assert isinstance(result[ERRORS_KEY]["first"], Boom)
+    assert result[ERRORS_KEY]["second"].dependency == "first"
 
 
 def test_abuild_raise_cancels_in_flight_tasks():
