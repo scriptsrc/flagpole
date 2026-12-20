@@ -21,14 +21,24 @@ receive those dependencies' values as keyword arguments named after them::
     # -> {"listeners": [...], "rules": [...]}
 
 Because ``needs`` can only reference fields that already exist, dependency
-cycles cannot be expressed, and registration order is always a valid
-execution order.
+cycles cannot be expressed.
+
+Each field receives only its declared needs and inputs and returns a value;
+fields never share a mutable dictionary.  That is what makes it safe to run
+independent fields concurrently (``executor=`` / ``abuild``).  Treat the
+values a field receives as read-only, since other fields may receive the same
+objects at the same time.
 """
 
+import asyncio
+import concurrent.futures
+import contextlib
 import functools
+import graphlib
 import inspect
+from collections.abc import Mapping
 
-__all__ = ["Builder", "Field", "Selection"]
+__all__ = ["Builder", "DependencyError", "ERRORS_KEY", "Field", "Selection"]
 
 
 class Selection(frozenset):
@@ -76,6 +86,7 @@ class Field:
         self.needs = needs
         self.internal = internal
         self.builder = builder
+        self.is_async = inspect.iscoroutinefunction(fn)
 
         params = inspect.signature(fn).parameters.values()
         positional_only = [p.name for p in params if p.kind is p.POSITIONAL_ONLY]
@@ -161,6 +172,11 @@ class Builder:
 
         def decorator(fn):
             field_name = name or fn.__name__
+            if field_name == ERRORS_KEY:
+                raise ValueError(
+                    "%r is reserved for recording errors; choose another field name"
+                    % ERRORS_KEY
+                )
             if field_name in self._fields:
                 raise ValueError("field %r is already registered" % field_name)
             field_needs = (needs,) if isinstance(needs, Field) else tuple(needs)
@@ -208,7 +224,7 @@ class Builder:
 
     def plan(self, only=None):
         """
-        Return the fields that ``build(only=...)`` would execute, in execution
+        Return the fields that ``build(only=...)`` would execute, in registration
         order.  Useful for debugging and testing selections.
         """
         return self._plan(self._requested(only))
@@ -223,7 +239,9 @@ class Builder:
                 stack.extend(field.needs)
         return [f for f in self._fields.values() if f in needed]
 
-    def build(self, only=None, *, inputs=None):
+    # --- building ------------------------------------------------------------
+
+    def build(self, only=None, *, inputs=None, on_error="raise", executor=None):
         """
         Execute the selected fields (and everything they need) and return
         their values as a new dictionary.
@@ -234,42 +252,296 @@ class Builder:
         :param inputs: Mapping of values available to every field.  Each field
             receives only the inputs its signature names, or all of them if it
             accepts ``**kwargs``.
-        :return: ``{field.name: value}`` for each executed field.  Internal fields
-            are omitted unless explicitly requested.
+        :param on_error: What to do when a field raises an exception:
+
+            - ``"raise"`` (default): stop and re-raise it.
+            - ``"record"``: leave the field out of the result, and add it to
+              ``result["_errors"]``, a ``{field_name: exception}`` dict.  Fields
+              that need a failed field are skipped and recorded with a
+              :class:`DependencyError`.
+            - ``"skip"``: like ``"record"``, but without ``_errors``.
+
+            Configuration mistakes (unknown fields, missing inputs) always raise,
+            before any field runs.
+        :param executor: A :class:`concurrent.futures.Executor` to run fields on,
+            such as a ``ThreadPoolExecutor``.  Fields whose needs are satisfied run
+            concurrently.  The caller owns the executor's lifecycle.  Defaults to
+            running fields one at a time in the calling thread.
+        :return: ``{field.name: value}`` for each successful field, in registration
+            order.  Internal fields are omitted unless explicitly requested.
         """
-        inputs = dict(inputs or {})
-        clashes = sorted(set(inputs) & set(self._fields))
+        return self.build_many(
+            [{}], only, inputs=inputs, on_error=on_error, executor=executor
+        )[0]
+
+    def build_many(
+        self, items, only=None, *, inputs=None, on_error="raise", executor=None
+    ):
+        """
+        Build one result per item.  Each item is a mapping of inputs specific to
+        that item, layered over the shared ``inputs``::
+
+            alb.build_many([{"arn": a} for a in arns], inputs={"conn": conn},
+                           executor=pool)
+
+        With an ``executor``, fields from *all* items share it, so total
+        concurrency is bounded by the executor's workers rather than by the
+        number of items.
+
+        Parameters are the same as :meth:`build`.  With ``on_error="raise"``, the
+        first failure in any item stops the whole batch; use ``"record"`` to keep
+        going and collect errors per item.
+
+        :return: A list of results, in the same order as ``items``.
+        """
+        runs = self._runs(items, only, inputs, on_error)
+        for run in runs:
+            run.reject_async()
+        _drive(runs, executor or _InlineExecutor())
+        return [run.result() for run in runs]
+
+    async def abuild(self, only=None, *, inputs=None, on_error="raise", limit=None):
+        """
+        Async version of :meth:`build`.  ``async def`` fields are awaited; plain
+        fields run in a worker thread via :func:`asyncio.to_thread` so they don't
+        block the event loop.
+
+        :param limit: Maximum number of fields running at once.  Defaults to no limit.
+        """
+        results = await self.abuild_many(
+            [{}], only, inputs=inputs, on_error=on_error, limit=limit
+        )
+        return results[0]
+
+    async def abuild_many(
+        self, items, only=None, *, inputs=None, on_error="raise", limit=None
+    ):
+        """
+        Async version of :meth:`build_many`.  ``limit`` bounds the number of
+        fields running at once across all items.
+        """
+        runs = self._runs(items, only, inputs, on_error)
+        await _adrive(runs, limit)
+        return [run.result() for run in runs]
+
+    def _runs(self, items, only, inputs, on_error):
+        if on_error not in _ON_ERROR:
+            raise ValueError(
+                "on_error must be one of %s, got %r" % (", ".join(_ON_ERROR), on_error)
+            )
+        if isinstance(items, Mapping):
+            raise TypeError(
+                "items must be an iterable of mappings; to build a single item use build()"
+            )
+        requested = self._requested(only)
+        plan = self._plan(requested)
+        shared = dict(inputs or {})
+        return [
+            _Run(self, requested, plan, {**shared, **item}, on_error) for item in items
+        ]
+
+
+_ON_ERROR = ("raise", "record", "skip")
+ERRORS_KEY = "_errors"
+
+
+class DependencyError(Exception):
+    """
+    Recorded for a field that was skipped because a field it needs failed.
+
+    :ivar field: Name of the skipped field.
+    :ivar dependency: Name of the failed field it needed.
+    """
+
+    def __init__(self, field, dependency):
+        super().__init__("field %r skipped because %r failed" % (field, dependency))
+        self.field = field
+        self.dependency = dependency
+
+
+class _Run:
+    """
+    The state of building one item: which fields are ready, done, or failed.
+
+    Drivers ask for ``ready()`` work, execute it however they like, and report
+    back with ``finish()``.  All state changes happen on the driver's thread.
+    """
+
+    def __init__(self, builder, requested, plan, inputs, on_error):
+        clashes = sorted(set(inputs) & set(builder._fields))
         if clashes:
             raise ValueError(
                 "inputs %s have the same names as fields; rename one to avoid ambiguity"
                 % clashes
             )
+        self.requested = requested
+        self.plan = plan
+        self.on_error = on_error
+        self.values = {}
+        self.errors = {}
+        # Resolve every field's input arguments up front, so configuration
+        # mistakes surface before any field (and any API call) runs.
+        self.input_kwargs = {f: _input_kwargs(builder, f, inputs) for f in plan}
+        self.order = {f: i for i, f in enumerate(plan)}
+        self.sorter = graphlib.TopologicalSorter({f: f.needs for f in plan})
+        self.sorter.prepare()
 
-        requested = self._requested(only)
-        values = {}
-        for field in self._plan(requested):
-            values[field] = field.fn(**self._arguments(field, values, inputs))
-
-        return {
-            f.name: v for f, v in values.items() if not f.internal or f in requested
-        }
-
-    def _arguments(self, field, values, inputs):
-        kwargs = {need.name: values[need] for need in field.needs}
-        for param, required in field._params.items():
-            if param in kwargs:
-                continue
-            if param in inputs:
-                kwargs[param] = inputs[param]
-            elif required:
-                hint = ""
-                if param in self._fields:
-                    hint = " (did you mean needs=[%s]?)" % param
+    def reject_async(self):
+        for field in self.plan:
+            if field.is_async:
                 raise TypeError(
-                    "field %r requires %r, which is neither in its needs nor a "
-                    "provided input%s" % (field.name, param, hint)
+                    "field %r is async; use abuild() or abuild_many()" % field.name
                 )
-        if field._accepts_var_kw:
-            for key, value in inputs.items():
+
+    @property
+    def active(self):
+        return self.sorter.is_active()
+
+    def ready(self):
+        """Return ``[(field, kwargs)]`` that can run now, in registration order."""
+        work = []
+        batch = self.sorter.get_ready()
+        while batch:
+            for field in sorted(batch, key=self.order.__getitem__):
+                failed = next((n for n in field.needs if n in self.errors), None)
+                if failed is not None:
+                    self.errors[field] = DependencyError(field.name, failed.name)
+                    self.sorter.done(field)
+                    continue
+                kwargs = {need.name: self.values[need] for need in field.needs}
+                kwargs.update(self.input_kwargs[field])
+                work.append((field, kwargs))
+            # Skipping a field may have released more fields to skip.
+            batch = self.sorter.get_ready()
+        return work
+
+    def finish(self, field, future):
+        """Record the outcome of a field from a completed future."""
+        exc = future.exception()
+        if exc is None:
+            self.values[field] = future.result()
+        elif not isinstance(exc, Exception):
+            raise exc  # KeyboardInterrupt, SystemExit, ...
+        elif self.on_error == "raise":
+            if hasattr(exc, "add_note"):  # Python 3.11+
+                exc.add_note("while building field %r" % field.name)
+            raise exc
+        else:
+            self.errors[field] = exc
+        self.sorter.done(field)
+
+    def result(self):
+        result = {
+            f.name: self.values[f]
+            for f in self.plan
+            if f in self.values and (not f.internal or f in self.requested)
+        }
+        if self.on_error == "record" and self.errors:
+            result[ERRORS_KEY] = {
+                f.name: self.errors[f] for f in self.plan if f in self.errors
+            }
+        return result
+
+
+def _input_kwargs(builder, field, inputs):
+    """The inputs ``field`` receives, validating that nothing required is missing."""
+    need_names = {need.name for need in field.needs}
+    kwargs = {}
+    for param, required in field._params.items():
+        if param in need_names:
+            continue
+        if param in inputs:
+            kwargs[param] = inputs[param]
+        elif required:
+            hint = ""
+            if param in builder._fields:
+                hint = " (did you mean needs=[%s]?)" % param
+            raise TypeError(
+                "field %r requires %r, which is neither in its needs nor a "
+                "provided input%s" % (field.name, param, hint)
+            )
+    if field._accepts_var_kw:
+        for key, value in inputs.items():
+            if key not in need_names:
                 kwargs.setdefault(key, value)
-        return kwargs
+    return kwargs
+
+
+class _InlineExecutor:
+    """Runs each submitted call immediately, in the calling thread."""
+
+    def submit(self, fn, /, **kwargs):
+        future = concurrent.futures.Future()
+        try:
+            future.set_result(fn(**kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return future
+
+
+def _drive(runs, executor):
+    pending = {}
+    try:
+        while any(run.active for run in runs):
+            submitted = False
+            for run in runs:
+                for field, kwargs in run.ready():
+                    future = executor.submit(field.fn, **kwargs)
+                    submitted = True
+                    if future.done():
+                        # Inline (or very fast) results: record immediately so a
+                        # failure in "raise" mode stops before more work starts.
+                        run.finish(field, future)
+                    else:
+                        pending[future] = (run, field)
+            if pending:
+                done, _ = concurrent.futures.wait(
+                    pending, return_when=concurrent.futures.FIRST_COMPLETED
+                )
+                for future in done:
+                    run, field = pending.pop(future)
+                    run.finish(field, future)
+            elif not submitted and any(run.active for run in runs):
+                # ready() drains everything it can, so an active run with nothing
+                # submitted and nothing pending would loop forever.
+                raise RuntimeError(  # pragma: no cover - defensive
+                    "flagpole: no progress possible; please report this"
+                )
+    except BaseException:
+        for future in pending:
+            future.cancel()
+        concurrent.futures.wait(pending)
+        raise
+
+
+async def _adrive(runs, limit):
+    semaphore = asyncio.Semaphore(limit) if limit else contextlib.nullcontext()
+
+    async def call(field, kwargs):
+        async with semaphore:
+            if field.is_async:
+                return await field.fn(**kwargs)
+            return await asyncio.to_thread(field.fn, **kwargs)
+
+    pending = {}
+    try:
+        while any(run.active for run in runs):
+            for run in runs:
+                for field, kwargs in run.ready():
+                    pending[asyncio.ensure_future(call(field, kwargs))] = (run, field)
+            if not pending:
+                # Only skips happened this round (dependents of failed fields).
+                if any(run.active for run in runs):  # pragma: no cover - defensive
+                    raise RuntimeError(
+                        "flagpole: no progress possible; please report this"
+                    )
+                break
+            done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for task in done:
+                run, field = pending.pop(task)
+                run.finish(field, task)
+    except BaseException:
+        for task in pending:
+            task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+        raise

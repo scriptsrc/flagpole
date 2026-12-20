@@ -6,7 +6,15 @@ and :class:`FlagRegistry`) is frozen in :mod:`flagpole.legacy` and re-exported
 here so existing code keeps working unchanged.
 """
 
-from flagpole.builder import Builder, Field, Selection
+from flagpole.builder import ERRORS_KEY, Builder, DependencyError, Field, Selection
 from flagpole.legacy import FlagRegistry, Flags
 
-__all__ = ["Builder", "Field", "Selection", "FlagRegistry", "Flags"]
+__all__ = [
+    "Builder",
+    "DependencyError",
+    "ERRORS_KEY",
+    "Field",
+    "Selection",
+    "FlagRegistry",
+    "Flags",
+]
