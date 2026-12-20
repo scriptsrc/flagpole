@@ -301,11 +301,61 @@ class Builder:
 
         :return: A list of results, in the same order as ``items``.
         """
-        runs = self._runs(items, only, inputs, on_error)
-        for run in runs:
-            run.reject_async()
-        _drive(runs, executor or _InlineExecutor())
+        job = self._job(only, inputs, on_error, sync=True)
+        # Create (and so validate) every item's run before anything executes.
+        runs = [job.run(item) for item in _check_items(items)]
+        for _ in _stream(iter(runs), executor or _InlineExecutor(), window=None):
+            pass
         return [run.result() for run in runs]
+
+    def iter_build(
+        self,
+        items,
+        only=None,
+        *,
+        inputs=None,
+        on_error="raise",
+        executor=None,
+        window=100,
+    ):
+        """
+        Like :meth:`build_many`, but yields ``(item, result)`` pairs as each item
+        completes, instead of returning a list at the end::
+
+            for item, result in alb.iter_build(arns_from_paginator(), executor=pool,
+                                               on_error="record"):
+                save(item["arn"], result)
+
+        ``items`` is consumed lazily, so it can be a generator over more items
+        than fit in memory.  At most ``window`` items are in progress at once;
+        as each completes, the next is pulled from ``items``.  Fields of all
+        in-progress items share the executor.
+
+        Results arrive in completion order.  Each item is the mapping you
+        supplied (not merged with ``inputs``), so you can tell results apart.
+
+        Leaving the loop early (``break``, an exception) cancels queued work.
+        While your loop body runs, fields already submitted to the executor
+        keep running, but no new ones start until you ask for the next result.
+
+        Arguments are validated before iteration starts, except per-item input
+        problems, which raise when that item is reached.
+
+        :param window: Maximum number of items in progress at once: a positive
+            integer, or ``None`` for no limit.  This bounds memory, not
+            concurrency; concurrency is bounded by the executor.
+        """
+        job = self._job(only, inputs, on_error, sync=True)
+        _check_positive("window", window)
+        items = _check_items(items)
+        executor = executor or _InlineExecutor()
+
+        def results():
+            runs = (job.run(item) for item in items)
+            for run in _stream(runs, executor, window):
+                yield run.item, run.result()
+
+        return results()
 
     async def abuild(self, only=None, *, inputs=None, on_error="raise", limit=None):
         """
@@ -328,34 +378,107 @@ class Builder:
         Async version of :meth:`build_many`.  ``limit`` bounds the number of
         fields running at once across all items.
         """
-        if limit is not None:
-            if isinstance(limit, bool) or not isinstance(limit, int):
-                raise TypeError(
-                    "limit must be a positive integer or None, got %r" % (limit,)
-                )
-            if limit < 1:
-                raise ValueError(
-                    "limit must be a positive integer or None, got %r" % (limit,)
-                )
-        runs = self._runs(items, only, inputs, on_error)
-        await _adrive(runs, limit)
+        _check_positive("limit", limit)
+        job = self._job(only, inputs, on_error, sync=False)
+        runs = [job.run(item) for item in _check_items(items)]
+        async for _ in _astream(_aiter(runs), limit, window=None):
+            pass
         return [run.result() for run in runs]
 
-    def _runs(self, items, only, inputs, on_error):
+    def aiter_build(
+        self, items, only=None, *, inputs=None, on_error="raise", limit=None, window=100
+    ):
+        """
+        Async version of :meth:`iter_build`.  ``items`` may be a regular or an
+        async iterable (an async paginator, for example)::
+
+            async with contextlib.aclosing(alb.aiter_build(items, limit=20)) as results:
+                async for item, result in results:
+                    ...
+
+        Using :func:`contextlib.aclosing` makes leaving the loop early cancel
+        in-flight fields immediately; otherwise that happens when the event
+        loop finalizes the generator.
+
+        :param limit: Maximum number of fields running at once (see :meth:`abuild`).
+        :param window: Maximum number of items in progress at once (see
+            :meth:`iter_build`).
+        """
+        _check_positive("limit", limit)
+        _check_positive("window", window)
+        job = self._job(only, inputs, on_error, sync=False)
+        if not hasattr(items, "__aiter__"):
+            items = _check_items(items)
+
+        async def results():
+            async def runs():
+                if hasattr(items, "__aiter__"):
+                    async for item in items:
+                        yield job.run(item)
+                else:
+                    for item in items:
+                        yield job.run(item)
+
+            async for run in _astream(runs(), limit, window):
+                yield run.item, run.result()
+
+        return results()
+
+    def _job(self, only, inputs, on_error, *, sync):
         if on_error not in _ON_ERROR:
             raise ValueError(
                 "on_error must be one of %s, got %r" % (", ".join(_ON_ERROR), on_error)
             )
-        if isinstance(items, Mapping):
-            raise TypeError(
-                "items must be an iterable of mappings; to build a single item use build()"
-            )
-        requested = self._requested(only)
-        plan = self._plan(requested)
-        shared = dict(inputs or {})
-        return [
-            _Run(self, requested, plan, {**shared, **item}, on_error) for item in items
-        ]
+        job = _Job(self, self._requested(only), dict(inputs or {}), on_error)
+        if sync:
+            for field in job.plan:
+                if field.is_async:
+                    raise TypeError(
+                        "field %r is async; use abuild(), abuild_many(), or "
+                        "aiter_build()" % field.name
+                    )
+        return job
+
+
+def _check_items(items):
+    if isinstance(items, Mapping):
+        raise TypeError(
+            "items must be an iterable of mappings; to build a single item use build()"
+        )
+    return items
+
+
+def _check_positive(name, value):
+    if value is None:
+        return
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("%s must be a positive integer or None, got %r" % (name, value))
+    if value < 1:
+        raise ValueError(
+            "%s must be a positive integer or None, got %r" % (name, value)
+        )
+
+
+async def _aiter(iterable):
+    for value in iterable:
+        yield value
+
+
+class _Job:
+    """Settings shared by every item of one build call, validated once."""
+
+    def __init__(self, builder, requested, shared_inputs, on_error):
+        self.builder = builder
+        self.requested = requested
+        self.plan = builder._plan(requested)
+        self.order = {f: i for i, f in enumerate(self.plan)}
+        self.shared_inputs = shared_inputs
+        self.on_error = on_error
+
+    def run(self, item):
+        if not isinstance(item, Mapping):
+            raise TypeError("each item must be a mapping of inputs, got %r" % (item,))
+        return _Run(self, item)
 
 
 _ON_ERROR = ("raise", "record", "skip")
@@ -384,31 +507,27 @@ class _Run:
     back with ``finish()``.  All state changes happen on the driver's thread.
     """
 
-    def __init__(self, builder, requested, plan, inputs, on_error):
+    def __init__(self, job, item):
+        inputs = {**job.shared_inputs, **item}
+        builder = job.builder
         clashes = sorted(set(inputs) & set(builder._fields))
         if clashes:
             raise ValueError(
                 "inputs %s have the same names as fields; rename one to avoid ambiguity"
                 % clashes
             )
-        self.requested = requested
-        self.plan = plan
-        self.on_error = on_error
+        self.item = item
+        self.requested = job.requested
+        self.plan = job.plan
+        self.order = job.order
+        self.on_error = job.on_error
         self.values = {}
         self.errors = {}
         # Resolve every field's input arguments up front, so configuration
         # mistakes surface before any field (and any API call) runs.
-        self.input_kwargs = {f: _input_kwargs(builder, f, inputs) for f in plan}
-        self.order = {f: i for i, f in enumerate(plan)}
-        self.sorter = graphlib.TopologicalSorter({f: f.needs for f in plan})
+        self.input_kwargs = {f: _input_kwargs(builder, f, inputs) for f in self.plan}
+        self.sorter = graphlib.TopologicalSorter({f: f.needs for f in self.plan})
         self.sorter.prepare()
-
-    def reject_async(self):
-        for field in self.plan:
-            if field.is_async:
-                raise TypeError(
-                    "field %r is async; use abuild() or abuild_many()" % field.name
-                )
 
     @property
     def active(self):
@@ -496,12 +615,30 @@ class _InlineExecutor:
         return future
 
 
-def _drive(runs, executor):
+def _stream(runs, executor, window):
+    """
+    Execute runs on ``executor``, yielding each run as it completes.
+
+    ``runs`` is an iterator, consumed lazily so that at most ``window`` runs
+    (``None``: unlimited) are in progress at once.  Closing the generator
+    early cancels queued work.
+    """
+    active = []
     pending = {}
+    exhausted = False
     try:
-        while any(run.active for run in runs):
+        while True:
+            while not exhausted and (window is None or len(active) < window):
+                run = next(runs, None)
+                if run is None:
+                    exhausted = True
+                else:
+                    active.append(run)
+            if not active:
+                return
+
             submitted = finished = False
-            for run in runs:
+            for run in active:
                 for field, kwargs in run.ready():
                     future = executor.submit(field, **kwargs)
                     submitted = True
@@ -512,6 +649,13 @@ def _drive(runs, executor):
                         finished = True
                     else:
                         pending[future] = (run, field)
+
+            completed = [run for run in active if not run.active]
+            if completed:
+                active = [run for run in active if run.active]
+                for run in completed:
+                    yield run
+                continue
             if finished:
                 # Those results may have released more fields.  Submit them
                 # before blocking, or they would sit idle behind unrelated
@@ -524,20 +668,21 @@ def _drive(runs, executor):
                 for future in done:
                     run, field = pending.pop(future)
                     run.finish(field, future)
-            elif not submitted and any(run.active for run in runs):
+            elif not submitted:  # pragma: no cover - defensive
                 # ready() drains everything it can, so an active run with nothing
                 # submitted and nothing pending would loop forever.
-                raise RuntimeError(  # pragma: no cover - defensive
-                    "flagpole: no progress possible; please report this"
-                )
-    except BaseException:
+                raise RuntimeError("flagpole: no progress possible; please report this")
+    finally:
         for future in pending:
             future.cancel()
         concurrent.futures.wait(pending)
-        raise
 
 
-async def _adrive(runs, limit):
+async def _astream(runs, limit, window):
+    """
+    Async version of :func:`_stream`.  ``runs`` is an async iterator; ``limit``
+    caps how many fields run at once.
+    """
     if limit is None:
         semaphore = contextlib.nullcontext()
     else:
@@ -549,25 +694,37 @@ async def _adrive(runs, limit):
                 return await field.fn(**kwargs)
             return await asyncio.to_thread(field.fn, **kwargs)
 
+    active = []
     pending = {}
+    exhausted = False
     try:
-        while any(run.active for run in runs):
-            for run in runs:
+        while True:
+            while not exhausted and (window is None or len(active) < window):
+                try:
+                    active.append(await anext(runs))
+                except StopAsyncIteration:
+                    exhausted = True
+            if not active:
+                return
+
+            for run in active:
                 for field, kwargs in run.ready():
                     pending[asyncio.ensure_future(call(field, kwargs))] = (run, field)
-            if not pending:
-                # Only skips happened this round (dependents of failed fields).
-                if any(run.active for run in runs):  # pragma: no cover - defensive
-                    raise RuntimeError(
-                        "flagpole: no progress possible; please report this"
-                    )
-                break
+
+            completed = [run for run in active if not run.active]
+            if completed:
+                active = [run for run in active if run.active]
+                for run in completed:
+                    yield run
+                continue
+            if not pending:  # pragma: no cover - defensive
+                raise RuntimeError("flagpole: no progress possible; please report this")
             done, _ = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
             for task in done:
                 run, field = pending.pop(task)
                 run.finish(field, task)
-    except BaseException:
+    finally:
         for task in pending:
             task.cancel()
-        await asyncio.gather(*pending, return_exceptions=True)
-        raise
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)

@@ -300,6 +300,63 @@ are defined at module level and their inputs and values can be pickled. Other
 executors (including ones that distribute work to other machines) should work
 if their `submit()` returns standard `concurrent.futures.Future` objects.
 
+### Streaming results for large batches
+
+`build_many` returns a list once everything is done. For large or unbounded
+inputs, `iter_build` yields `(item, result)` pairs as each item completes:
+
+```python
+def every_arn():  # e.g. walking a paginated list API
+    for page in range(3):
+        for i in range(10):
+            yield {"arn": "alb-%d-%d" % (page, i)}
+
+
+saved = {}
+with ThreadPoolExecutor(max_workers=16) as pool:
+    for item, result in alb.iter_build(
+        every_arn(),
+        only=rules,
+        executor=pool,
+        on_error="record",
+        window=100,
+    ):
+        saved[item["arn"]] = result  # e.g. write to a database
+
+assert len(saved) == 30
+```
+
+- `items` is consumed lazily, so it can be a generator over millions of
+  resources.
+- At most `window` items (default 100) are in progress at once. That bounds
+  memory; the executor still bounds concurrency.
+- Results arrive in completion order. The `item` is your own mapping, so you
+  know which result is which.
+- Leaving the loop early cancels queued work.
+
+`aiter_build` is the asyncio version. It also accepts async iterables, such as
+an async paginator. Wrap it in `contextlib.aclosing` so that leaving the loop
+early cancels in-flight fields right away:
+
+```python
+import contextlib
+
+
+async def stream_versions():
+    async def services():
+        for n in range(5):
+            yield {"url": "https://svc-%d" % n}
+
+    found = []
+    async with contextlib.aclosing(svc.aiter_build(services(), limit=10)) as results:
+        async for item, result in results:
+            found.append((item["url"], result["version"]))
+    return found
+
+
+assert len(asyncio.run(stream_versions())) == 5
+```
+
 ## Migrating from 1.x
 
 flagpole 2.x adds a new API alongside the old one. `Flags` and `FlagRegistry`
@@ -362,4 +419,4 @@ assert v2 == v1
 | `pass_datastructure=True` | Not needed |
 | `start_with=d` | `{**d, **builder.build(...)}` |
 | `Circular Dependency Error` at runtime | Cycles can't be written |
-| | New: `on_error=`, `executor=`, `abuild()`, `build_many()` |
+| | New: `on_error=`, `executor=`, `abuild()`, `build_many()`, `iter_build()` |
