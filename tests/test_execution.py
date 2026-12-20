@@ -1,6 +1,7 @@
 """Error handling, executors, async, and build_many."""
 
 import asyncio
+import concurrent.futures
 import sys
 import threading
 import time
@@ -254,6 +255,45 @@ def test_executor_raise_mode_cancels_queued_work():
     assert len(started) < 20
 
 
+class MixedExecutor:
+    """Runs fields named in `inline` immediately; everything else on a thread pool."""
+
+    def __init__(self, pool, inline):
+        self.pool = pool
+        self.inline = inline
+
+    def submit(self, fn, /, **kwargs):
+        if fn.name in self.inline:
+            future = concurrent.futures.Future()
+            future.set_result(fn(**kwargs))
+            return future
+        return self.pool.submit(fn, **kwargs)
+
+
+def test_work_released_by_instant_results_is_submitted_before_blocking():
+    # `fast` completes during submit() and releases `child`.  `slow` is pending
+    # and waits for `child` to run.  The engine must submit `child` before
+    # blocking on `slow`, or `slow` times out (previously a deadlock).
+    b = Builder()
+    child_ran = threading.Event()
+
+    @b.field
+    def fast():
+        return 1
+
+    @b.field
+    def slow():
+        return child_ran.wait(timeout=2)
+
+    @b.field(needs=[fast])
+    def child(fast):
+        child_ran.set()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = b.build(executor=MixedExecutor(pool, inline={"fast"}))
+    assert result["slow"] is True
+
+
 def test_fields_pickle_by_reference():
     import pickle
 
@@ -354,6 +394,21 @@ def test_abuild_limit(limit, expected_peak):
     b, state = concurrency_probe(5)
     asyncio.run(b.abuild(limit=limit))
     assert state["peak"] == expected_peak
+
+
+@pytest.mark.parametrize("limit", [0, -1])
+def test_abuild_rejects_nonpositive_limit(limit):
+    b, state = concurrency_probe(2)
+    with pytest.raises(ValueError, match="limit must be a positive integer or None"):
+        asyncio.run(b.abuild(limit=limit))
+    assert state["peak"] == 0
+
+
+@pytest.mark.parametrize("limit", [1.5, "2", True])
+def test_abuild_rejects_non_integer_limit(limit):
+    b, _ = concurrency_probe(1)
+    with pytest.raises(TypeError, match="limit must be a positive integer or None"):
+        asyncio.run(b.abuild(limit=limit))
 
 
 def test_abuild_error_modes(flaky):

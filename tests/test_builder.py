@@ -163,6 +163,45 @@ def test_var_kwargs_field_receives_needs_and_inputs():
     assert b.build(only=two, inputs={"x": 9})["two"] == {"one": 1, "x": 9}
 
 
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_self_is_an_ordinary_input_name(use_pool):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = Builder()
+
+    @b.field
+    def echo(self):
+        return self
+
+    @b.field
+    def spread(**kwargs):
+        return kwargs
+
+    assert echo(self=7) == 7
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = b.build(inputs={"self": 7}, executor=pool if use_pool else None)
+    assert result == {"echo": 7, "spread": {"self": 7}}
+
+
+@pytest.mark.parametrize("use_pool", [False, True])
+def test_self_is_an_ordinary_field_name(use_pool):
+    from concurrent.futures import ThreadPoolExecutor
+
+    b = Builder()
+
+    @b.field(name="self")
+    def me():
+        return 1
+
+    @b.field(needs=[me])
+    def doubled(self):
+        return self * 2
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        result = b.build(executor=pool if use_pool else None)
+    assert result == {"self": 1, "doubled": 2}
+
+
 def test_build_does_not_mutate_inputs(alb):
     inputs = dict(INPUTS)
     alb.build(inputs=inputs)

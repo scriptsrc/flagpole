@@ -111,7 +111,8 @@ class Field:
                         % (name, need.name, need.name)
                     )
 
-    def __call__(self, *args, **kwargs):
+    def __call__(self, /, *args, **kwargs):
+        # `self` is positional-only so a field may have a parameter named "self".
         return self.fn(*args, **kwargs)
 
     def __reduce__(self):
@@ -312,7 +313,8 @@ class Builder:
         fields run in a worker thread via :func:`asyncio.to_thread` so they don't
         block the event loop.
 
-        :param limit: Maximum number of fields running at once.  Defaults to no limit.
+        :param limit: Maximum number of fields running at once: a positive integer,
+            or ``None`` (the default) for no limit.
         """
         results = await self.abuild_many(
             [{}], only, inputs=inputs, on_error=on_error, limit=limit
@@ -326,6 +328,15 @@ class Builder:
         Async version of :meth:`build_many`.  ``limit`` bounds the number of
         fields running at once across all items.
         """
+        if limit is not None:
+            if isinstance(limit, bool) or not isinstance(limit, int):
+                raise TypeError(
+                    "limit must be a positive integer or None, got %r" % (limit,)
+                )
+            if limit < 1:
+                raise ValueError(
+                    "limit must be a positive integer or None, got %r" % (limit,)
+                )
         runs = self._runs(items, only, inputs, on_error)
         await _adrive(runs, limit)
         return [run.result() for run in runs]
@@ -489,7 +500,7 @@ def _drive(runs, executor):
     pending = {}
     try:
         while any(run.active for run in runs):
-            submitted = False
+            submitted = finished = False
             for run in runs:
                 for field, kwargs in run.ready():
                     future = executor.submit(field, **kwargs)
@@ -498,8 +509,14 @@ def _drive(runs, executor):
                         # Inline (or very fast) results: record immediately so a
                         # failure in "raise" mode stops before more work starts.
                         run.finish(field, future)
+                        finished = True
                     else:
                         pending[future] = (run, field)
+            if finished:
+                # Those results may have released more fields.  Submit them
+                # before blocking, or they would sit idle behind unrelated
+                # pending work (and deadlock if that work waits on them).
+                continue
             if pending:
                 done, _ = concurrent.futures.wait(
                     pending, return_when=concurrent.futures.FIRST_COMPLETED
@@ -521,7 +538,10 @@ def _drive(runs, executor):
 
 
 async def _adrive(runs, limit):
-    semaphore = asyncio.Semaphore(limit) if limit else contextlib.nullcontext()
+    if limit is None:
+        semaphore = contextlib.nullcontext()
+    else:
+        semaphore = asyncio.Semaphore(limit)
 
     async def call(field, kwargs):
         async with semaphore:
